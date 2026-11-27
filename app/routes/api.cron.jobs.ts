@@ -17,6 +17,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   try {
     // Get active user profiles to evaluate matches against
     const usersWithProfiles = await prisma.user.findMany({
+      where: { profile: { isNot: null } },
       include: { profile: true },
     });
 
@@ -26,23 +27,28 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
     // Fetch fresh job listings from remote sources
     const rawJobs = await fetchAllJobsInParallel();
-    
+
     // 1. Deduplicate rawJobs by URL upfront
     const uniqueRawJobs = Array.from(
       new Map(rawJobs.map((job) => [job.url, job])).values()
     );
 
-    let processedCount = 0;
+   let processedCount = 0;
+    let skippedExistingCount = 0;
+    const MAX_EVALUATIONS_PER_RUN = 25;
+    let evaluationCount = 0;
 
     for (const user of usersWithProfiles) {
+      if (evaluationCount >= MAX_EVALUATIONS_PER_RUN) break;
+
       const profile = user.profile;
       if (!profile) continue;
 
-      // Limit evaluations per user run to avoid serverless rate-limit timeouts
       const candidateJobs = uniqueRawJobs.slice(0, 15);
 
       for (const rawJob of candidateJobs) {
-        // Skip early if job URL already exists for this specific user
+        if (evaluationCount >= MAX_EVALUATIONS_PER_RUN) break;
+
         const existing = await prisma.job.findUnique({
           where: {
             userId_url: {
@@ -52,9 +58,13 @@ export async function loader({ request }: LoaderFunctionArgs) {
           },
         });
 
-        if (existing) continue;
+        if (existing) {
+          skippedExistingCount++;
+          continue;
+        }
 
-        // Run AI evaluation chain (Gemini Flash with Groq fallback)
+        evaluationCount++;
+
         const evalResult = await evaluateJobOpportunity(
           rawJob.title,
           rawJob.description,
@@ -68,7 +78,6 @@ export async function loader({ request }: LoaderFunctionArgs) {
           }
         );
 
-        // 2. Use upsert instead of create to safely ignore concurrent duplicates
         await prisma.job.upsert({
           where: {
             userId_url: {
@@ -76,7 +85,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
               url: rawJob.url,
             },
           },
-          update: {}, // No updates if it already exists
+          update: {},
           create: {
             userId: user.id,
             title: rawJob.title,
@@ -101,7 +110,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
     return Response.json({
       success: true,
-      message: `Cron job executed successfully. Processed ${processedCount} job opportunities.`,
+      message: `Cron job executed successfully. Processed ${processedCount} new jobs (${skippedExistingCount} already existed).`,
     });
   } catch (error: any) {
     console.error("Cron Job Execution Error:", error);
