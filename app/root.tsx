@@ -10,6 +10,34 @@ import {
 import type { Route } from "./+types/root";
 import "./app.css";
 
+
+
+
+export function meta({ }: Route.MetaArgs) {
+  const title = "ApplyPilot — AI-Powered CV Parsing & Smart Job Matching";
+  const description =
+    "Upload your CV or enter your skills to find high-confidence job matches (75%+) powered by Gemini and Groq, complete with AI-generated cover letters and one-click apply.";
+
+  return [
+    { title },
+    { name: "description", content: description },
+    {
+      name: "keywords",
+      content:
+        "AI job search, CV parser, resume matcher, AI cover letter generator, Gemini AI, Groq, automated job application",
+    },
+    // Open Graph / Social Sharing
+    { property: "og:type", content: "website" },
+    { property: "og:title", content: title },
+    { property: "og:description", content: description },
+    // Twitter Card
+    { name: "twitter:card", content: "summary_large_image" },
+    { name: "twitter:title", content: title },
+    { name: "twitter:description", content: description },
+  ];
+};
+
+
 export const links: Route.LinksFunction = () => [
   { rel: "preconnect", href: "https://fonts.googleapis.com" },
   {

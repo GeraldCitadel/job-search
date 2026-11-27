@@ -1,0 +1,61 @@
+datasource db {
+  provider = "postgresql"
+}
+
+generator client {
+   provider = "prisma-client"
+   output   = "../app/generated/prisma"
+}
+
+model User {
+  id            String       @id @default(cuid())
+  email         String       @unique
+  passwordHash  String?
+  name          String
+  avatarUrl     String?
+  googleId      String?      @unique
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+  profile       UserProfile?
+  jobs          Job[]
+}
+
+model UserProfile {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fullName        String
+  phone           String?
+  rawCvText       String   @db.Text
+  skills          String[] @default([])
+  targetRoles     String[] @default([])
+  targetCities    String[] @default([])
+  targetCountries String[] @default([])
+  updatedAt       DateTime @updatedAt
+}
+
+model Job {
+  id                 String    @id @default(cuid())
+  userId             String
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title              String
+  company            String
+  locationRaw        String
+  city               String?
+  country            String?
+  locationType       String    // ONSITE, REMOTE, HYBRID
+  description        String    @db.Text
+  url                String
+  source             String
+  salary             String?
+  isRelevant         Boolean   @default(false)
+  matchScore         Int?
+  isInTargetLocation Boolean   @default(false)
+  tailoredCv         Json?
+  coverLetter        String?   @db.Text
+  status             String    @default("NEW") // NEW, SAVED, APPLIED, REJECTED
+  createdAt          DateTime  @default(now())
+  appliedAt          DateTime?
+
+  @@unique([userId, url])
+}
