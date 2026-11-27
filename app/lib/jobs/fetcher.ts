@@ -1,11 +1,17 @@
 import { fetchArbeitnowJobs } from './arbeitnow'
 import { fetchRemotiveJobs } from './remotive'
+import { fetchRemoteOKJobs } from './remoteok'
+import { fetchJobicyJobs } from './jobicy'
 import type { NormalizedJob } from './types'
 
-export async function fetchAllJobsInParallel(): Promise<NormalizedJob[]> {
+export async function fetchAllJobsInParallel(
+  targetRoles: string[] = []
+): Promise<NormalizedJob[]> {
   const results = await Promise.allSettled([
-    fetchArbeitnowJobs(),
-    fetchRemotiveJobs(),
+    fetchArbeitnowJobs(targetRoles),
+    fetchRemotiveJobs(targetRoles),
+    fetchRemoteOKJobs(targetRoles),
+    fetchJobicyJobs(targetRoles),
   ])
 
   const jobs: NormalizedJob[] = []
@@ -15,7 +21,6 @@ export async function fetchAllJobsInParallel(): Promise<NormalizedJob[]> {
     }
   }
 
-  // Deduplicate by URL
   const seen = new Set<string>()
   return jobs.filter((job) => {
     if (!job.url || seen.has(job.url)) return false

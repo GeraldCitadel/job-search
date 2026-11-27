@@ -1,69 +1,169 @@
-import type { LoaderFunctionArgs } from "react-router";
-import { evaluateJobOpportunity } from "~/lib/jobs/ai/chain";
-import { prisma } from "~/lib/db.server";
-import { fetchAllJobsInParallel } from "~/lib/jobs/fetcher";
+import type { LoaderFunctionArgs } from 'react-router'
+import { evaluateJobOpportunity } from '~/lib/jobs/ai/chain'
+import { prisma } from '~/lib/db.server'
+import { fetchAllJobsInParallel } from '~/lib/jobs/fetcher'
+
+const MAX_EVALUATIONS_PER_RUN = 10
+const CANDIDATES_PER_USER = 15
+const TIME_BUDGET_MS = 60_000
+
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'has', 'had',
+  'are', 'was', 'were', 'been', 'being', 'will', 'would', 'could', 'should',
+  'into', 'about', 'over', 'under', 'between', 'through', 'during', 'before',
+  'after', 'above', 'below', 'each', 'other', 'such', 'only', 'own', 'same',
+  'than', 'too', 'very', 'can', 'just', 'work', 'working', 'worked', 'years',
+  'year', 'experience', 'experienced', 'skills', 'summary', 'education',
+  'university', 'college', 'degree', 'bachelor', 'master', 'responsible',
+  'managed', 'developed', 'created', 'team', 'using', 'including', 'across',
+])
+
+function extractKeywordsFromCv(rawCvText: string): string[] {
+  if (!rawCvText) return []
+
+  const counts = new Map<string, number>()
+  const tokens = rawCvText
+    .toLowerCase()
+    .replace(/[^a-z0-9+#.\s-]/g, ' ')
+    .split(/\s+/)
+
+  for (const token of tokens) {
+    if (token.length < 3 || STOP_WORDS.has(token) || /^\d+$/.test(token)) continue
+    counts.set(token, (counts.get(token) || 0) + 1)
+  }
+
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 20)
+    .map(([word]) => word)
+}
+
+function getUserKeywords(profile: {
+  targetRoles: string[]
+  skills: string[]
+  rawCvText: string
+}): string[] {
+  const explicitTerms = [...profile.targetRoles, ...profile.skills]
+    .flatMap((entry) => entry.split(/[\s,/()-]+/))
+    .map((term) => term.trim().toLowerCase())
+    .filter((term) => term.length >= 3 && !STOP_WORDS.has(term))
+
+  if (explicitTerms.length > 0) {
+    return Array.from(new Set(explicitTerms))
+  }
+
+  return extractKeywordsFromCv(profile.rawCvText)
+}
+
+function filterJobsForUser<T extends { title: string; description: string }>(
+  jobs: T[],
+  keywords: string[]
+): { matched: T[]; filteredOutCount: number } {
+  // If user has no target roles, skills, or CV text yet, pass all jobs through
+  if (keywords.length === 0) {
+    return { matched: jobs, filteredOutCount: 0 }
+  }
+
+  const matched = jobs.filter((job) => {
+    const haystack = `${job.title} ${job.description}`.toLowerCase()
+    return keywords.some((kw) => haystack.includes(kw))
+  })
+
+  return {
+    matched,
+    filteredOutCount: jobs.length - matched.length,
+  }
+}
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  // Verify Cron Secret if configured on Vercel
-  const authHeader = request.headers.get("authorization");
+  const startedAt = Date.now()
+
+  const authHeader = request.headers.get('authorization')
   if (
     process.env.CRON_SECRET &&
     authHeader !== `Bearer ${process.env.CRON_SECRET}` &&
-    process.env.NODE_ENV === "production"
+    process.env.NODE_ENV === 'production'
   ) {
-    return Response.json({ error: "Unauthorized cron execution" }, { status: 401 });
+    return Response.json({ error: 'Unauthorized cron execution' }, { status: 401 })
   }
 
   try {
-    // Get active user profiles to evaluate matches against
     const usersWithProfiles = await prisma.user.findMany({
       where: { profile: { isNot: null } },
       include: { profile: true },
-    });
+    })
 
     if (usersWithProfiles.length === 0) {
-      return Response.json({ message: "No active user profiles found to process." });
+      return Response.json({ message: 'No active user profiles found to process.' })
     }
 
-    // Fetch fresh job listings from remote sources
-    const rawJobs = await fetchAllJobsInParallel();
+    // Collect unique target roles across all active users for upstream fetchers
+    const allTargetRoles = Array.from(
+      new Set(usersWithProfiles.flatMap((u) => u.profile?.targetRoles || []))
+    )
 
-    // 1. Deduplicate rawJobs by URL upfront
+    // Shuffle users each run so every user gets fair access to the daily evaluation budget
+    const shuffledUsers = [...usersWithProfiles].sort(() => Math.random() - 0.5)
+
+    const rawJobs = await fetchAllJobsInParallel(allTargetRoles)
     const uniqueRawJobs = Array.from(
       new Map(rawJobs.map((job) => [job.url, job])).values()
-    );
+    )
 
-   let processedCount = 0;
-    let skippedExistingCount = 0;
-    const MAX_EVALUATIONS_PER_RUN = 25;
-    let evaluationCount = 0;
+    let processedCount = 0
+    let skippedExistingCount = 0
+    let skippedKeywordCount = 0
+    let evaluationCount = 0
+    let stoppedEarly = false
 
-    for (const user of usersWithProfiles) {
-      if (evaluationCount >= MAX_EVALUATIONS_PER_RUN) break;
+    for (const user of shuffledUsers) {
+      if (evaluationCount >= MAX_EVALUATIONS_PER_RUN || Date.now() - startedAt > TIME_BUDGET_MS) {
+        stoppedEarly = true
+        break
+      }
 
-      const profile = user.profile;
-      if (!profile) continue;
+      const profile = user.profile
+      if (!profile) continue
 
-      const candidateJobs = uniqueRawJobs.slice(0, 15);
+      // 1. Filter full job list by this user's own profile keywords
+      const userKeywords = getUserKeywords({
+        targetRoles: profile.targetRoles,
+        skills: profile.skills,
+        rawCvText: profile.rawCvText,
+      })
+      const { matched: userMatchedJobs, filteredOutCount } = filterJobsForUser(
+        uniqueRawJobs,
+        userKeywords
+      )
+      skippedKeywordCount += filteredOutCount
+
+      if (userMatchedJobs.length === 0) continue
+
+      // 2. Check existing URLs across all matched jobs for this user BEFORE slicing
+      const matchedUrls = userMatchedJobs.map((j) => j.url)
+      const existingJobs = await prisma.job.findMany({
+        where: {
+          userId: user.id,
+          url: { in: matchedUrls },
+        },
+        select: { url: true },
+      })
+      const existingUrlSet = new Set(existingJobs.map((j) => j.url))
+
+      // 3. Keep only unseen matched jobs, then slice CANDIDATES_PER_USER
+      const unseenMatchedJobs = userMatchedJobs.filter((j) => !existingUrlSet.has(j.url))
+      skippedExistingCount += userMatchedJobs.length - unseenMatchedJobs.length
+
+      const candidateJobs = unseenMatchedJobs.slice(0, CANDIDATES_PER_USER)
+      if (candidateJobs.length === 0) continue
 
       for (const rawJob of candidateJobs) {
-        if (evaluationCount >= MAX_EVALUATIONS_PER_RUN) break;
-
-        const existing = await prisma.job.findUnique({
-          where: {
-            userId_url: {
-              userId: user.id,
-              url: rawJob.url,
-            },
-          },
-        });
-
-        if (existing) {
-          skippedExistingCount++;
-          continue;
+        if (evaluationCount >= MAX_EVALUATIONS_PER_RUN || Date.now() - startedAt > TIME_BUDGET_MS) {
+          stoppedEarly = true
+          break
         }
 
-        evaluationCount++;
+        evaluationCount++
 
         const evalResult = await evaluateJobOpportunity(
           rawJob.title,
@@ -76,7 +176,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
             targetCities: profile.targetCities,
             targetCountries: profile.targetCountries,
           }
-        );
+        )
 
         await prisma.job.upsert({
           where: {
@@ -93,7 +193,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
             locationRaw: rawJob.locationRaw,
             city: evalResult.city || null,
             country: evalResult.country || null,
-            locationType: evalResult.locationType || "REMOTE",
+            locationType: evalResult.locationType || 'REMOTE',
             description: rawJob.description,
             url: rawJob.url,
             source: rawJob.source,
@@ -102,18 +202,23 @@ export async function loader({ request }: LoaderFunctionArgs) {
             matchScore: evalResult.matchScore,
             isInTargetLocation: evalResult.isInTargetLocation,
           },
-        });
+        })
 
-        processedCount++;
+        processedCount++
       }
     }
 
     return Response.json({
       success: true,
-      message: `Cron job executed successfully. Processed ${processedCount} new jobs (${skippedExistingCount} already existed).`,
-    });
+      elapsedMs: Date.now() - startedAt,
+      stoppedEarly,
+      processedCount,
+      skippedExistingCount,
+      skippedKeywordCount,
+      message: `Processed ${processedCount} new jobs (${skippedExistingCount} existing, ${skippedKeywordCount} filtered out).`,
+    })
   } catch (error: any) {
-    console.error("Cron Job Execution Error:", error);
-    return Response.json({ error: error.message || "Failed to run cron job" }, { status: 500 });
+    console.error('Cron Job Execution Error:', error)
+    return Response.json({ error: error.message || 'Failed to run cron job' }, { status: 500 })
   }
 }
